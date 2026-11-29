@@ -280,6 +280,21 @@
       .ss-print.fadein { animation: ssFade 1.6s ease both; }
       @keyframes ssFade { from { opacity: 0; } to { opacity: 1; } }
       @media (prefers-reduced-motion: reduce) { .ss-print.fadein { animation: none; } }
+      /* ---------- 追加演出：飛んでくる写真／ハートのフィナーレ ---------- */
+      .ss-rows { transition: opacity .8s ease; }
+      .ss-stage.heart .ss-rows { opacity: 0; }
+      .ss-fly-layer { position: absolute; inset: 0; z-index: 4; pointer-events: none; }
+      .ss-print.ss-fly-print {
+        position: absolute; left: 50%; top: 50%; width: 48cqw; margin: 0;
+        box-shadow: 0 2.4cqw 5cqw rgba(103, 82, 48, .28);
+      }
+      .ss-heart-layer { position: absolute; inset: 0; z-index: 4; pointer-events: none; }
+      .ss-print.ss-heart-tile {
+        position: absolute; margin: 0;
+        transition: transform 1.5s cubic-bezier(.22,.8,.3,1), opacity 1.1s ease;
+      }
+      @media (prefers-reduced-motion: reduce) { .ss-print.ss-heart-tile { transition: none; } }
+      .ss-controls button:disabled { opacity: .45; cursor: not-allowed; }
       .ss-empty {
         position: absolute; inset: 0; display: grid; place-items: center; text-align: center;
         color: #978a70; font-size: 2cqw; letter-spacing: .14em; padding: 0 8cqw;
@@ -454,8 +469,11 @@
     <div class="slideshow" id="slideshow" role="dialog" aria-label="ライブスライドショー">
       <div class="ss-stage" id="ssStage">
         <div class="ss-rows" id="ssRows"></div>
+        <div class="ss-fly-layer" id="ssFlyLayer"></div>
+        <div class="ss-heart-layer hidden" id="ssHeartLayer"></div>
         <div class="ss-empty hidden" id="ssEmpty">写真が届くのを待っています</div>
         <div class="ss-controls">
+          <button type="button" id="ssHeartBtn">ハートを作る</button>
           <button type="button" id="ssPauseBtn">一時停止</button>
           <button type="button" id="ssCloseBtn">閉じる</button>
         </div>
@@ -879,9 +897,14 @@
       /* ================= スライドショー =================
          確定デザイン「プリントの川、余白の壁」：
          紙色 #efe9df フラット／装飾なし、白縁プリント（3:2、幅3種、傾き±2度）、
-         4段すべて左→右・約10秒/枚、新着はフェードインのみ、右下QRカード、16:9固定 */
+         4段すべて左→右・約10秒/枚、右下QRカード、16:9固定
+         追加演出：新着は大きく飛んできてから川へ合流／ハートのフィナーレ */
       var ssOpen = false, ssTimer = null, ssKnown = {}, ssRowSegs = [], ssCounts = [0, 0, 0, 0];
       var SS_SPEEDS = [1, 0.94, 1.07, 0.98]; /* 段ごとの僅かな速度差 */
+      var ssAllPhotos = [];                    /* ハート用に最新の全写真を保持 */
+      var ssFlyQueue = [], ssFlyBusy = false;  /* 飛んでくる演出のキュー */
+      var ssHeartActive = false, ssHeartTimer = null;
+      var SS_REDUCED = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
 
       function ssPrintEl(p, fade) {
         var h = hashStr(p.id);
@@ -925,6 +948,10 @@
       }
       function openSlideshow() {
         ssOpen = true;
+        ssHeartActive = false; ssFlyQueue = []; ssFlyBusy = false;
+        $("ssStage").classList.remove("heart");
+        var hb = $("ssHeartBtn"); if (hb) hb.textContent = "ハートを作る";
+        var hl = $("ssHeartLayer"); if (hl) { hl.innerHTML = ""; hl.classList.add("hidden"); }
         $("slideshow").classList.add("open");
         $("ssStage").classList.remove("paused");
         $("ssPauseBtn").textContent = "一時停止";
@@ -933,6 +960,7 @@
           var rowsEl = $("ssRows"); rowsEl.innerHTML = "";
           ssRowSegs = []; ssKnown = {};
           list.forEach(function (p) { ssKnown[p.id] = true; });
+          ssAllPhotos = list; updateHeartBtn();
           $("ssEmpty").classList.toggle("hidden", list.length > 0);
           /* 4段にラウンドロビンで配分 */
           var buckets = [[], [], [], []];
@@ -958,29 +986,172 @@
         clearInterval(ssTimer);
         ssTimer = setInterval(pollNewPhotos, 4000);
       }
+      /* 一番短い段の末尾へ合流させる（従来の追加処理を共通化） */
+      function ssAppendToRow(p, fade) {
+        var r = 0;
+        for (var k = 1; k < 4; k++) if (ssCounts[k] < ssCounts[r]) r = k;
+        var segs = ssRowSegs[r];
+        if (!segs || !segs[0] || !segs[1]) return;
+        segs[0].appendChild(ssPrintEl(p, fade));
+        segs[1].appendChild(ssPrintEl(p, false));
+        ssCounts[r]++;
+        var track = segs[0].parentNode;
+        if (track) track.style.animationDuration = (ssCounts[r] * 10 * SS_SPEEDS[r]) + "s";
+      }
+      /* 新着を大きく飛ばして見せる（下から拡大して中央へ→約2秒保持→縮小して川へ） */
+      function flyPhoto(p) {
+        return new Promise(function (resolve) {
+          var layer = $("ssFlyLayer");
+          if (!layer || SS_REDUCED || typeof Element.prototype.animate !== "function") { resolve(); return; }
+          var el = ssPrintEl(p, false);
+          el.classList.remove("gap");
+          el.classList.add("ss-fly-print");
+          el.style.transform = "";
+          layer.appendChild(el);
+          var C = "translate(-50%, -50%)";
+          var done = false;
+          function finish() {
+            if (done) return; done = true;
+            if (el.parentNode) el.parentNode.removeChild(el);
+            resolve();
+          }
+          setTimeout(finish, 4500); /* アニメーションが詰まった場合の保険 */
+          try {
+            el.animate([
+              { transform: C + " translateY(48cqw) scale(.5) rotate(-4deg)", opacity: 0 },
+              { transform: C + " scale(1) rotate(0deg)", opacity: 1 }
+            ], { duration: 750, easing: "cubic-bezier(.22,.8,.3,1)", fill: "forwards" }).finished
+            .then(function () {
+              return el.animate([
+                { transform: C + " scale(1) rotate(0deg)", opacity: 1 },
+                { transform: C + " scale(1.02) rotate(0deg)", opacity: 1 }
+              ], { duration: 2000, fill: "forwards" }).finished;
+            })
+            .then(function () {
+              return el.animate([
+                { transform: C + " scale(1.02) rotate(0deg)", opacity: 1 },
+                { transform: C + " translate(-38cqw, -19cqw) scale(.2) rotate(-3deg)", opacity: 0 }
+              ], { duration: 650, easing: "ease-in", fill: "forwards" }).finished;
+            })
+            .then(finish, finish);
+          } catch (e) { finish(); }
+        });
+      }
+      function processFlyQueue() {
+        if (ssFlyBusy || ssHeartActive || !ssOpen) return;
+        var p = ssFlyQueue.shift();
+        if (!p) return;
+        ssFlyBusy = true;
+        flyPhoto(p).then(function () {
+          ssAppendToRow(p, true);
+          ssFlyBusy = false;
+          processFlyQueue();
+        });
+      }
       function pollNewPhotos() {
         if (!ssOpen) return;
         getAllPhotos().then(function (list) {
+          ssAllPhotos = list;
+          updateHeartBtn();
           var fresh = list.filter(function (p) { return !ssKnown[p.id]; });
           if (!fresh.length) return;
           $("ssEmpty").classList.add("hidden");
-          fresh.forEach(function (p, i) {
+          fresh.forEach(function (p) {
             ssKnown[p.id] = true;
-            /* 一番短い段の末尾に、フェードインで静かに合流 */
-            var r = 0;
-            for (var k = 1; k < 4; k++) if (ssCounts[k] < ssCounts[r]) r = k;
-            var segs = ssRowSegs[r];
-            if (!segs) return;
-            segs[0].appendChild(ssPrintEl(p, true));
-            segs[1].appendChild(ssPrintEl(p, false));
-            ssCounts[r]++;
-            var track = segs[0].parentNode;
-            track.style.animationDuration = (ssCounts[r] * 10 * SS_SPEEDS[r]) + "s";
+            if (SS_REDUCED || ssHeartActive) { ssAppendToRow(p, true); return; }
+            ssFlyQueue.push(p);
+            /* 溜まりすぎたら古いものから間引く（演出なしでそのまま川へ合流） */
+            while (ssFlyQueue.length > 3) ssAppendToRow(ssFlyQueue.shift(), true);
           });
+          processFlyQueue();
         });
       }
+      /* ================= ハートのフィナーレ ================= */
+      function updateHeartBtn() {
+        var btn = $("ssHeartBtn");
+        if (btn) btn.disabled = !ssHeartActive && !ssAllPhotos.length;
+      }
+      function heartCells() {
+        /* ハートの陰関数 (u²+v²−1)³ − u²v³ < 0 の内側にあるグリッドセルを返す */
+        var cellW = 6.5, cellH = 7.2, cols = 15, rows = 7;
+        var offX = (100 - cols * cellW) / 2, offY = (56.25 - rows * cellH) / 2;
+        var cells = [];
+        for (var r = 0; r < rows; r++) {
+          for (var c = 0; c < cols; c++) {
+            var cx = offX + (c + .5) * cellW;
+            var cy = offY + (r + .5) * cellH;
+            var u = (cx - 50) / 24;
+            var v = (28.1 - cy) / 22;
+            var q = Math.pow(u * u + v * v - 1, 3) - u * u * v * v * v;
+            if (q < 0) cells.push({ left: offX + c * cellW, top: offY + r * cellH });
+          }
+        }
+        return cells;
+      }
+      function showHeart() {
+        if (ssHeartActive || !ssAllPhotos.length) return;
+        ssHeartActive = true;
+        $("ssStage").classList.add("heart");
+        var layer = $("ssHeartLayer");
+        layer.innerHTML = "";
+        layer.classList.remove("hidden");
+        var pool = ssAllPhotos.slice();
+        for (var i = pool.length - 1; i > 0; i--) {
+          var j = Math.floor(Math.random() * (i + 1));
+          var t = pool[i]; pool[i] = pool[j]; pool[j] = t;
+        }
+        var tiles = [];
+        heartCells().forEach(function (cell, idx) {
+          var el = ssPrintEl(pool[idx % pool.length], false);
+          el.classList.remove("gap");
+          el.classList.add("ss-heart-tile");
+          el.style.width = "6.5cqw";
+          el.style.left = cell.left + "cqw";
+          el.style.top = cell.top + "cqw";
+          el.style.transform = "translate(" + (Math.random() * 60 - 30) + "cqw, " + (Math.random() * 40 - 20) + "cqw) scale(.6) rotate(" + (Math.random() * 24 - 12) + "deg)";
+          el.style.opacity = "0";
+          el.style.transitionDelay = (idx * 45) + "ms";
+          layer.appendChild(el);
+          tiles.push(el);
+        });
+        requestAnimationFrame(function () {
+          requestAnimationFrame(function () {
+            tiles.forEach(function (el, idx) {
+              el.style.transform = "rotate(" + (((idx * 37) % 41) - 20) / 10 + "deg)";
+              el.style.opacity = "1";
+            });
+          });
+        });
+        $("ssHeartBtn").textContent = "もどる";
+        clearTimeout(ssHeartTimer);
+        ssHeartTimer = setTimeout(hideHeart, 12000); /* 約12秒保持して自動で川へ戻る */
+      }
+      function hideHeart() {
+        if (!ssHeartActive) return;
+        ssHeartActive = false;
+        clearTimeout(ssHeartTimer);
+        $("ssStage").classList.remove("heart");
+        var layer = $("ssHeartLayer");
+        Array.prototype.forEach.call(layer.children, function (el) {
+          el.style.transitionDelay = "0ms";
+          el.style.opacity = "0";
+        });
+        setTimeout(function () { layer.innerHTML = ""; layer.classList.add("hidden"); }, 800);
+        var btn = $("ssHeartBtn");
+        if (btn) btn.textContent = "ハートを作る";
+        updateHeartBtn();
+        processFlyQueue();
+      }
+      $("ssHeartBtn").addEventListener("click", function () {
+        if (ssHeartActive) hideHeart(); else showHeart();
+      });
       function closeSlideshow() {
         ssOpen = false;
+        if (ssHeartActive) hideHeart();
+        clearTimeout(ssHeartTimer);
+        $("ssStage").classList.remove("heart");
+        ssFlyQueue = []; ssFlyBusy = false;
+        var fl = $("ssFlyLayer"); if (fl) fl.innerHTML = "";
         $("slideshow").classList.remove("open");
         clearInterval(ssTimer);
       }
